@@ -31,6 +31,8 @@ public class AuthService {
     }
 
     public Session login(String email, String password) {
+        if (password.getBytes(StandardCharsets.UTF_8).length > 72)
+            throw new ResponseStatusException(HttpStatus.UNAUTHORIZED, "Invalid email or password");
         var account = accounts.findByEmail(normalize(email));
         boolean matches = passwords.matches(password, account.map(Account::getPasswordHash).orElse(dummyHash));
         if (!matches || account.isEmpty()) throw new ResponseStatusException(HttpStatus.UNAUTHORIZED, "Invalid email or password");

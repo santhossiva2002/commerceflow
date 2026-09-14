@@ -31,7 +31,8 @@ import static org.assertj.core.api.Assertions.*;
 import static org.awaitility.Awaitility.await;
 
 @SpringBootTest(properties = {"spring.config.import=", "app.messaging.enabled=true", "app.outbox.scheduling-enabled=false",
-        "app.cache.enabled=true", "app.cache.ttl-seconds=2"})
+        "app.cache.enabled=true", "app.cache.ttl-seconds=2", "spring.kafka.producer.properties.delivery.timeout.ms=1500",
+        "spring.kafka.producer.properties.request.timeout.ms=500", "spring.kafka.producer.properties.max.block.ms=1000"})
 @Testcontainers
 @DirtiesContext
 class MessagingCacheTests {
@@ -61,6 +62,7 @@ class MessagingCacheTests {
     @Autowired ProductDetailReader cache;
     @Autowired StringRedisTemplate redis;
     @Autowired TransactionTemplate tx;
+    @Autowired OutboxAdminController outboxAdmin;
 
     long product() { return products.createProduct(request("Original", "9.95")).id(); }
     CreateProductRequest request(String name, String price) {
@@ -161,6 +163,32 @@ class MessagingCacheTests {
             products.deactivate(id);
             assertThatThrownBy(() -> cache.get(id)).hasMessageContaining("Product not found");
         } finally { redisContainer.getDockerClient().unpauseContainerCmd(redisContainer.getContainerId()).exec(); }
-        await().atMost(Duration.ofSeconds(10)).untilAsserted(() -> assertThat(redis.getConnectionFactory().getConnection().ping()).isEqualTo("PONG"));
+        await().atMost(Duration.ofSeconds(10)).untilAsserted(() -> {
+            try (var connection = redis.getConnectionFactory().getConnection()) { assertThat(connection.ping()).isEqualTo("PONG"); }
+        });
+    }
+
+    @Test void producerOutageParksAfterFiveAttemptsAndExplicitRetryRecovers() {
+        drain();
+        var order = order();
+        UUID eventId = jdbc.sql("select event_id from outbox where aggregate_id=?").param(order.id()).query(UUID.class).single();
+        broker.getDockerClient().pauseContainerCmd(broker.getContainerId()).exec();
+        try {
+            for (int attempt = 1; attempt <= 5; attempt++) {
+                // Advance the durable retry schedule in this isolated database; no timing sleeps.
+                jdbc.sql("update outbox set next_attempt_at=current_timestamp where event_id=?").param(eventId).update();
+                assertThat(publisher.publishNext()).isTrue();
+                assertThat(jdbc.sql("select attempts from outbox where event_id=?").param(eventId).query(Integer.class).single()).isEqualTo(attempt);
+            }
+            assertThat(jdbc.sql("select dead from outbox where event_id=?").param(eventId).query(Boolean.class).single()).isTrue();
+            assertThat(publisher.publishNext()).isFalse();
+            assertThat(count(order.id())).isZero();
+        } finally { broker.getDockerClient().unpauseContainerCmd(broker.getContainerId()).exec(); }
+        outboxAdmin.retry(eventId);
+        await().atMost(Duration.ofSeconds(30)).untilAsserted(() -> {
+            publisher.publishNext();
+            assertThat(jdbc.sql("select published_at is not null from outbox where event_id=?").param(eventId).query(Boolean.class).single()).isTrue();
+        });
+        await().atMost(Duration.ofSeconds(20)).untilAsserted(() -> assertThat(count(order.id())).isEqualTo(1));
     }
 }

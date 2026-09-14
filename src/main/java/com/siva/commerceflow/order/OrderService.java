@@ -29,7 +29,7 @@ public class OrderService {
                          List<Item> items, List<History> history, String paymentStatus) {}
     public enum Fulfilment { PROCESSING, SHIPPED, DELIVERED }
 
-    @Transactional(readOnly = true)
+    @Transactional(readOnly = true, isolation = org.springframework.transaction.annotation.Isolation.REPEATABLE_READ)
     public Detail detail(UUID id, long customerId, boolean administrator) {
         var summary = jdbc.sql("select id,status,total,currency,created_at from orders where id=? and (? or customer_id=?)")
                 .params(id, administrator, customerId).query((rs, n) -> new Summary(rs.getObject("id", UUID.class),
@@ -40,9 +40,9 @@ public class OrderService {
                         .query((rs, n) -> new History(rs.getString(1), rs.getString(2), rs.getTimestamp(3).toInstant())).list(),
                 jdbc.sql("select status from payments where order_id=?").param(id).query(String.class).optional().orElse("PENDING"));
     }
-    @Transactional(readOnly = true)
+    @Transactional(readOnly = true, isolation = org.springframework.transaction.annotation.Isolation.REPEATABLE_READ)
     public PageResponse<Summary> list(long customerId, boolean administrator, int page, int size) {
-        if (page < 0 || size < 1 || size > 100) throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Invalid pagination");
+        if (page < 0 || page > 10000 || size < 1 || size > 100) throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Invalid pagination");
         long total = jdbc.sql("select count(*) from orders where (? or customer_id=?)").params(administrator, customerId).query(Long.class).single();
         var result = jdbc.sql("select id,status,total,currency,created_at from orders where (? or customer_id=?) order by created_at desc,id limit ? offset ?")
                 .params(administrator, customerId, size, (long) page * size)

@@ -25,7 +25,7 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 
 @SpringBootTest(properties = {"spring.config.import=", "app.messaging.enabled=false", "app.cache.enabled=false"})
-@AutoConfigureMockMvc
+@AutoConfigureMockMvc(print = org.springframework.boot.webmvc.test.autoconfigure.MockMvcPrint.NONE)
 @Testcontainers
 class CommerceflowApplicationTests {
     @Container static final PostgreSQLContainer postgres = new PostgreSQLContainer("postgres:17");
@@ -266,5 +266,70 @@ class CommerceflowApplicationTests {
             hold.get(5, TimeUnit.SECONDS);
         }
         assertThat(checkout.checkout(user, "in-progress", request).status()).isEqualTo("CONFIRMED");
+    }
+
+    @Test void categoriesFiltersPaginationAndLengthsMatchTheSchema() throws Exception {
+        String token = admin(), slug = "category-" + UUID.randomUUID();
+        var categoryResult = mvc.perform(post("/api/v1/categories").header("Authorization", "Bearer " + token).contentType("application/json")
+                .content(json.writeValueAsString(Map.of("name", "Test category", "slug", slug))))
+                .andExpect(status().isCreated()).andReturn();
+        long category = json.readTree(categoryResult.getResponse().getContentAsString()).get("id").asLong();
+        mvc.perform(get("/api/v1/categories/" + category)).andExpect(status().isOk());
+        mvc.perform(post("/api/v1/categories").header("Authorization", "Bearer " + token).contentType("application/json")
+                .content(json.writeValueAsString(Map.of("name", "Duplicate", "slug", slug)))).andExpect(status().isConflict());
+        products.createProduct(new CreateProductRequest("Matching Lamp", "FILTER-"+UUID.randomUUID(), new BigDecimal("12.50"), category));
+        products.createProduct(new CreateProductRequest("Matching Chair", "FILTER-"+UUID.randomUUID(), new BigDecimal("20.00"), category));
+        products.createProduct(new CreateProductRequest("Other", "FILTER-"+UUID.randomUUID(), new BigDecimal("30.00"), category));
+        mvc.perform(get("/api/v1/products").param("search","Matching").param("categoryId",Long.toString(category))
+                .param("minPrice","10").param("maxPrice","25").param("sort","-price").param("size","1"))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.totalElements").value(2))
+                .andExpect(jsonPath("$.totalPages").value(2)).andExpect(jsonPath("$.content[0].name").value("Matching Chair"));
+        mvc.perform(get("/api/v1/products").param("search","Matching").param("categoryId",Long.toString(category))
+                .param("sort","-price").param("size","1").param("page","1"))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.content[0].name").value("Matching Lamp"));
+        mvc.perform(get("/api/v1/products").param("search","%").param("categoryId",Long.toString(category)))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.totalElements").value(0));
+        mvc.perform(get("/api/v1/products?page=2147483647")).andExpect(status().isBadRequest());
+        mvc.perform(post("/api/v1/products").header("Authorization", "Bearer " + token).contentType("application/json")
+                .content(json.writeValueAsString(new CreateProductRequest("a".repeat(201), "s".repeat(101), new BigDecimal("1.111"), category))))
+                .andExpect(status().isBadRequest()).andExpect(jsonPath("$.fieldErrors.name").exists())
+                .andExpect(jsonPath("$.fieldErrors.sku").exists()).andExpect(jsonPath("$.fieldErrors.price").exists());
+    }
+
+    @Test void staleCartAndKeyScopingAndUnexpectedRollbackAreSafe() {
+        long first = account(), second = account(), product = stocked(first, 10);
+        long stale = carts.set(first, product, 1).version();
+        long current = carts.set(first, product, 2).version();
+        assertThatThrownBy(() -> checkout.checkout(first, "versioned", intent(stale, true))).hasMessageContaining("Cart changed");
+        assertThatThrownBy(() -> transaction.executeWithoutResult(status -> {
+            checkout.checkout(first, "rollback", intent(current, true));
+            throw new IllegalStateException("Injected failure before commit");
+        })).isInstanceOf(IllegalStateException.class);
+        assertThat(inventory.get(product).onHand()).isEqualTo(10);
+        assertThat(jdbc.sql("select count(*) from orders where customer_id=?").param(first).query(Long.class).single()).isZero();
+        var a = checkout.checkout(first, "shared", intent(current, true));
+        var b = checkout.checkout(second, "shared", intent(carts.set(second, product, 1).version(), true));
+        assertThat(a.id()).isNotEqualTo(b.id());
+        assertThat(inventory.get(product).onHand()).isEqualTo(7);
+        assertThatThrownBy(() -> inventory.adjust(product, -8, "Too much removal", first)).hasMessageContaining("Adjustment would");
+        assertThatThrownBy(() -> orders.cancel(a.id(), second)).hasMessageContaining("Order not found");
+    }
+
+    @Test void tokenExpiryCorsAndLongUtf8PasswordsFailSafely() throws Exception {
+        var encoder = org.springframework.security.oauth2.jwt.NimbusJwtEncoder.withSecretKey(
+                new javax.crypto.spec.SecretKeySpec(Base64.getDecoder().decode(secret), "HmacSHA256")).build();
+        var now = java.time.Instant.now();
+        var claims = org.springframework.security.oauth2.jwt.JwtClaimsSet.builder().issuer("commerceflow").subject("1")
+                .issuedAt(now.minusSeconds(7200)).expiresAt(now.minusSeconds(3600)).claim("roles",List.of("ADMIN")).build();
+        String expired = encoder.encode(org.springframework.security.oauth2.jwt.JwtEncoderParameters.from(
+                org.springframework.security.oauth2.jwt.JwsHeader.with(org.springframework.security.oauth2.jose.jws.MacAlgorithm.HS256).build(), claims)).getTokenValue();
+        mvc.perform(get("/api/v1/admin/products").header("Authorization","Bearer " + expired)).andExpect(status().isUnauthorized()).andExpect(jsonPath("$.status").value(401));
+        mvc.perform(options("/api/v1/products").header("Origin","https://untrusted.example").header("Access-Control-Request-Method","POST"))
+                .andExpect(status().isForbidden()).andExpect(header().doesNotExist("Access-Control-Allow-Origin"));
+        mvc.perform(options("/api/v1/products").header("Origin","http://localhost:5173").header("Access-Control-Request-Method","GET"))
+                .andExpect(status().isOk()).andExpect(header().string("Access-Control-Allow-Origin","http://localhost:5173"));
+        mvc.perform(post("/api/v1/auth/login").contentType("application/json").content(json.writeValueAsString(Map.of("email",email(),"password","é".repeat(60)))))
+                .andExpect(status().isUnauthorized());
+        mvc.perform(put("/api/v1/auth/login")).andExpect(status().isMethodNotAllowed()).andExpect(jsonPath("$.status").value(405));
     }
 }

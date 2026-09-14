@@ -23,6 +23,11 @@ public class CategoryController {
     @GetMapping
     public List<Response> list() { return categories.findAll(Sort.by("id")).stream().map(Response::from).toList(); }
 
+    @GetMapping("/{id}")
+    public Response detail(@PathVariable Long id) {
+        return Response.from(categories.findById(id).orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Category not found")));
+    }
+
     @PostMapping
     @Transactional
     public ResponseEntity<Response> create(@Valid @RequestBody Request request) {

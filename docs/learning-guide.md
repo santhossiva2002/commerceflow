@@ -77,6 +77,50 @@ Interview: **Why can a naive delete-on-update cache still be stale?** A concurre
 
 Exercise: fetch the same product twice and inspect `/api/v1/admin/cache/stats`. Record actual hits/misses; do not infer a performance percentage from these counts.
 
-## Later chapters
+## 8. Frontend state and the API contract
 
-Frontend flows and the five-minute demo will be documented as their actual implementations are completed.
+Read `frontend/src/api.ts:api`, `auth.tsx:AuthProvider`, `catalogue.tsx:Catalogue`, `ui.tsx:useLoad`, and `cart.tsx:CartPage` (especially its nested `checkout` and `newCheckout` functions).
+The API helper adds an in-memory Bearer token and turns JSON error responses into `ApiFailure`. `useLoad` aborts obsolete requests; views provide loading, empty, validation and failure states. Hash routes require no extra routing service. `AuthProvider` expires the in-memory session; reloading requires login.
+
+`CartPage.checkout` writes the customer-scoped intent to sessionStorage before sending it. A lost response leaves the same key/body available. Refresh and re-login do not create another checkout. Starting a new logical attempt is an explicit button, with order-history guidance if the old result is unknown. A completed replay returns the initial receipt; live order detail shows subsequent fulfilment.
+
+Read `admin.tsx:AdminCatalogue` and `StockEditor`, then `orders.tsx:OrdersPage` and `OrderDetail`. Hiding administrator navigation is only a usability measure; Spring Security remains the authority. Product cards use typographic artwork rather than pretending a product image service exists.
+
+Interview: **Why keep tokens in memory?** It avoids persistent token storage, at the cost of login after refresh. It does not defeat active XSS. Follow-up: what changes if you adopt an HttpOnly cookie or backend-for-frontend? Discuss CSRF, SameSite, CORS and refresh-token rotation before choosing.
+
+Exercise: read `frontend/tests/journey.spec.ts`. Its first test lets the real checkout commit, aborts only delivery of the response, reloads the page, logs in and compares retry key/body with the originals. Explain why mocking a successful JSON response would not test the same failure mode.
+
+## 9. Operations and test strategy
+
+Read `Dockerfile`, `frontend/Dockerfile`, `compose.yaml`, `compose.verify.yaml`, `.github/workflows/ci.yml` and `scripts/verify-runtime.cjs`.
+The Maven wrapper and enforcer use Java 21. Maven, forked Spring Boot, tests and containers specify UTC because this environment's historical Asia/Calcutta JVM value was rejected by PostgreSQL. Flyway applies new versions and Hibernate validates entity mappings. V1's original checksum is preserved.
+
+`CommerceflowApplicationTests` uses real PostgreSQL: authorization/ownership, normalization/uniqueness races, filtering and pagination, snapshots, final-unit competition, transactional rollback, idempotency, failed payments, cancellation and lock timeouts. `MessagingCacheTests` adds real Kafka and Redis: outbox recovery/crash duplicates, atomic notification rollback, DLT, producer parking/retry, cache TTL/commit/rollback and outages. Awaitility/latches/future deadlines wait for specific conditions; tests do not rely on arbitrary sleeps.
+
+The browser tests use a separate `commerceflow-verify` stack. Its volumes and ports are different from development. The runtime helper verifies order/cart/stock/idempotency after API and PostgreSQL restart, with Kafka recovery. It stores test-only state in ignored `.local`; never attach that directory to a portfolio or support issue.
+
+Interview: **Why test with PostgreSQL rather than H2?** SQL locking, identity columns, constraints, transaction failures and ON CONFLICT semantics are part of this design. Follow-up: distinguish integration tests, deterministic concurrency tests and load tests. This suite verifies targeted races; it is not a throughput benchmark or proof of correctness under every possible schedule.
+
+Exercise: run `./mvnw.cmd -B -ntp verify`, inspect the test methods and explain the regression each assertion catches. Break the conditional reservation update in a disposable branch and predict which test fails. Never modify applied migrations or clean the development database for an exercise.
+
+## Five-minute project demonstration
+
+Prepare the local stack and development administrator with the README commands. Keep `.env`, tokens and passwords off-screen. Start with a catalogue product priced at 1,599 INR and stock 10; create it through the administrator UI if needed.
+
+1. **0:00–0:45 — Architecture:** show the README diagram. One Spring Boot application, clear module packages, PostgreSQL as authority, Kafka/Redis as supporting infrastructure. Point to unchanged V1 and additive V2/V3.
+2. **0:45–1:30 — Catalogue/security:** log in as administrator, create/edit a category/product, adjust stock with a reason. Log out and register a customer. Show that admin navigation disappears and explain the backend 403 test.
+3. **1:30–2:15 — Purchase:** filter the catalogue, open a product and set cart quantity. Select failed simulated payment first; show retained cart and failed-order history. Start a new checkout, select successful payment, and show the confirmed receipt and cleared cart.
+4. **2:15–3:00 — Reliability:** use Retry saved checkout and show the same order ID. Explain the stored cart version/fingerprint and PostgreSQL locks. Open the automated lost-response browser test and final-unit concurrency test.
+5. **3:00–3:45 — Asynchronous/cache:** refresh notifications; show the stored confirmation. With an admin token kept private, demonstrate cache counters via the API and explain that a hit still checks the database version. Describe the outbox crash window and consumer dedup.
+6. **3:45–4:30 — Order lifecycle:** show the original item name/price snapshot after a catalogue edit. Demonstrate cancellation before processing, or advance another order through processing/shipped/delivered and show cancellation is no longer available.
+7. **4:30–5:00 — Evidence and limits:** show observed test/build results and the restart evidence in `build-progress.md`. Explain the local payment mock, single-node infrastructure and remaining public-deployment security work. Do not claim real payment/email, high availability, exactly-once delivery or unmeasured speedups.
+
+## Suggested next learning exercises (not implemented features)
+
+- Add optimistic version checks to administrator edit DTOs to detect a stale form rather than accepting last-writer-wins.
+- Design a remote-payment state machine with signed webhooks, provider idempotency and reservation expiry before integrating any real provider.
+- Design an operator-reviewed DLT replay procedure and retention policy for outbox/idempotency records.
+- Compare in-memory JWT storage with a cookie/BFF design and write down its threat model.
+- Add database backup/restore drills in a disposable environment and verify migration compatibility.
+
+These exercises are future learning work, not claims about current implementation. The source/status in `build-progress.md` is the authority when preparing a later DOCX edition.

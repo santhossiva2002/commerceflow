@@ -1,0 +1,16 @@
+# Disposable verification stack. Always use -p commerceflow-verify.
+services:
+  postgres:
+    ports: !override ["127.0.0.1:15432:5432"]
+  redis:
+    ports: !override ["127.0.0.1:16379:6379"]
+  kafka:
+    ports: !override ["127.0.0.1:19092:9092"]
+    environment:
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://localhost:19092,INTERNAL://kafka:29092
+  api:
+    ports: !override ["127.0.0.1:18080:8080"]
+    environment:
+      CORS_ORIGINS: http://localhost:18081
+  frontend:
+    ports: !override ["127.0.0.1:18081:80"]

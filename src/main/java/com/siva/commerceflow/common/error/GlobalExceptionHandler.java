@@ -46,6 +46,13 @@ public class GlobalExceptionHandler {
     public ResponseEntity<ApiError> framework(org.springframework.web.ErrorResponseException e) {
         return error(e.getStatusCode().value(), "Request could not be handled");
     }
+    @ExceptionHandler({org.springframework.web.HttpRequestMethodNotSupportedException.class,
+            org.springframework.web.HttpMediaTypeNotSupportedException.class,
+            org.springframework.web.servlet.resource.NoResourceFoundException.class,
+            org.springframework.web.servlet.NoHandlerFoundException.class})
+    public ResponseEntity<ApiError> routing(Exception e) {
+        return error(((org.springframework.web.ErrorResponse) e).getStatusCode().value(), "Request could not be handled");
+    }
     @ExceptionHandler(Exception.class)
     public ResponseEntity<ApiError> unexpected(Exception e) {
         LoggerFactory.getLogger(getClass()).error("Request failed: {}", e.getClass().getSimpleName());

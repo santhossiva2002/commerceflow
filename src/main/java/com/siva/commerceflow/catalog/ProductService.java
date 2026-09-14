@@ -23,7 +23,7 @@ public class ProductService {
     }
     public PageResponse<ProductResponse> browse(String search, Long categoryId, BigDecimal minPrice,
             BigDecimal maxPrice, int page, int size, String sort, boolean includeInactive) {
-        if (page < 0 || size < 1 || size > 100 || search.length() > 200 ||
+        if (page < 0 || page > 10000 || size < 1 || size > 100 || search.length() > 200 ||
                 (minPrice != null && minPrice.signum() < 0) || (maxPrice != null && maxPrice.signum() < 0) ||
                 (minPrice != null && maxPrice != null && minPrice.compareTo(maxPrice) > 0))
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Invalid catalogue filters or pagination");
