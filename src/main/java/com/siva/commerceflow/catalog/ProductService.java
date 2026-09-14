@@ -1,79 +1,87 @@
 package com.siva.commerceflow.catalog;
 
+import com.siva.commerceflow.common.api.PageResponse;
+import java.math.BigDecimal;
+import java.util.*;
+import org.springframework.context.ApplicationEventPublisher;
+import org.springframework.data.domain.*;
+import org.springframework.data.jpa.domain.Specification;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.server.ResponseStatusException;
 
-import java.math.BigDecimal;
-import java.util.Comparator;
-import java.util.List;
-import java.util.Locale;
-import java.util.Map;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.atomic.AtomicLong;
-
 @Service
+@Transactional(readOnly = true)
 public class ProductService {
-
-    private final Map<Long, ProductResponse> products =
-            new ConcurrentHashMap<>();
-
-    private final AtomicLong nextId = new AtomicLong(3);
-
-    public ProductService() {
-        products.put(1L, new ProductResponse(
-                1L, "Mechanical Keyboard", "KEYBOARD-001",
-                new BigDecimal("2499.00")
-        ));
-
-        products.put(2L, new ProductResponse(
-                2L, "Wireless Mouse", "MOUSE-001",
-                new BigDecimal("799.00")
-        ));
+    private final ProductRepository products;
+    private final CategoryRepository categories;
+    private final ApplicationEventPublisher events;
+    public record ProductChanged(Long id) {}
+    public ProductService(ProductRepository products, CategoryRepository categories, ApplicationEventPublisher events) {
+        this.products = products; this.categories = categories; this.events = events;
     }
-
-    public List<ProductResponse> getProducts() {
-        return products.values().stream()
-                .sorted(Comparator.comparing(ProductResponse::id))
-                .toList();
+    public PageResponse<ProductResponse> browse(String search, Long categoryId, BigDecimal minPrice,
+            BigDecimal maxPrice, int page, int size, String sort, boolean includeInactive) {
+        if (page < 0 || size < 1 || size > 100 || search.length() > 200 ||
+                (minPrice != null && minPrice.signum() < 0) || (maxPrice != null && maxPrice.signum() < 0) ||
+                (minPrice != null && maxPrice != null && minPrice.compareTo(maxPrice) > 0))
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Invalid catalogue filters or pagination");
+        Sort ordering = switch (sort) {
+            case "id" -> Sort.by("id");
+            case "price" -> Sort.by("price").and(Sort.by("id"));
+            case "-price" -> Sort.by(Sort.Direction.DESC, "price").and(Sort.by("id"));
+            case "name" -> Sort.by("name").and(Sort.by("id"));
+            case "-createdAt" -> Sort.by(Sort.Direction.DESC, "createdAt").and(Sort.by("id"));
+            default -> throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Invalid sort");
+        };
+        Specification<Product> spec = (root, query, cb) -> {
+            var predicates = new ArrayList<jakarta.persistence.criteria.Predicate>();
+            if (!includeInactive) predicates.add(cb.isTrue(root.get("active")));
+            if (categoryId != null) predicates.add(cb.equal(root.get("category").get("id"), categoryId));
+            if (minPrice != null) predicates.add(cb.greaterThanOrEqualTo(root.get("price"), minPrice));
+            if (maxPrice != null) predicates.add(cb.lessThanOrEqualTo(root.get("price"), maxPrice));
+            if (!search.isBlank()) {
+                String pattern = "%" + search.strip().toLowerCase(Locale.ROOT).replace("!", "!!").replace("%", "!%").replace("_", "!_") + "%";
+                predicates.add(cb.or(cb.like(cb.lower(root.get("name")), pattern, '!'), cb.like(cb.lower(root.get("sku")), pattern, '!')));
+            }
+            return cb.and(predicates.toArray(jakarta.persistence.criteria.Predicate[]::new));
+        };
+        return PageResponse.from(products.findAll(spec, PageRequest.of(page, size, ordering)).map(ProductResponse::from));
     }
-
     public ProductResponse getProductById(Long id) {
-        ProductResponse product = products.get(id);
-
-        if (product == null) {
-            throw new ResponseStatusException(
-                    HttpStatus.NOT_FOUND, "Product not found"
-            );
-        }
-
-        return product;
+        return ProductResponse.from(products.findById(id).filter(Product::isActive).orElseThrow(ProductService::notFound));
     }
-
-    public synchronized ProductResponse createProduct(
-            CreateProductRequest request
-    ) {
-        String sku = request.sku().strip().toUpperCase(Locale.ROOT);
-
-        boolean skuExists = products.values().stream()
-                .anyMatch(product -> product.sku().equals(sku));
-
-        if (skuExists) {
-            throw new ResponseStatusException(
-                    HttpStatus.CONFLICT, "SKU already exists"
-            );
-        }
-
-        Long id = nextId.getAndIncrement();
-
-        ProductResponse product = new ProductResponse(
-                id,
-                request.name().strip(),
-                sku,
-                request.price()
-        );
-
-        products.put(id, product);
-        return product;
+    @Transactional
+    public ProductResponse createProduct(CreateProductRequest request) {
+        return ProductResponse.from(products.saveAndFlush(new Product(request.name().strip(), normalizeSku(request.sku()),
+                request.price(), category(request.categoryId()))));
+    }
+    @Transactional
+    public ProductResponse update(Long id, CreateProductRequest request) {
+        var product = products.lockById(id).orElseThrow(ProductService::notFound);
+        product.update(request.name().strip(), normalizeSku(request.sku()), request.price(), category(request.categoryId()));
+        products.flush();
+        events.publishEvent(new ProductChanged(id));
+        return ProductResponse.from(product);
+    }
+    @Transactional
+    public void deactivate(Long id) {
+        var product = products.lockById(id).orElseThrow(ProductService::notFound);
+        product.deactivate();
+        products.flush();
+        events.publishEvent(new ProductChanged(id));
+    }
+    private Category category(Long id) {
+        return (id == null ? categories.findBySlug("uncategorized") : categories.findById(id))
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Category not found"));
+    }
+    private String normalizeSku(String sku) {
+        String normalized = sku.strip().toUpperCase(Locale.ROOT);
+        if (normalized.isEmpty()) throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "SKU must not be blank");
+        return normalized;
+    }
+    public static ResponseStatusException notFound() {
+        return new ResponseStatusException(HttpStatus.NOT_FOUND, "Product not found");
     }
 }

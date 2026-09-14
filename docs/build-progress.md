@@ -1,0 +1,43 @@
+# CommerceFlow build progress
+
+## 2026-09-14 — implementation started
+
+This is an implementation log, not a claim that the full project is verified.
+
+### Milestones
+1. A/B: database catalogue, consistent errors, authentication and authorization.
+2. C/D: persistent cart, inventory, order/payment transactions and safe retries.
+3. E/F: transactional outbox, Kafka notifications and resilient Redis cache.
+4. G: React/TypeScript customer and administrator workflows.
+5. H: isolated integration tests, Docker/CI, browser/restart verification and learning guide.
+
+### Initial evidence and safeguards
+- No applicable AGENTS.md found in inspected repository/parent paths.
+- Existing modified configuration and newly staged V1/Compose are user work; preserved.
+- `.env` is already untracked and ignored; its contents were not printed.
+- V1 is reported applied by the user and will remain byte-for-byte unchanged.
+- Local Java verified: Temurin 21.0.12.1; Maven Wrapper verified: Maven 3.9.16.
+- Node verified: 22.16.0; npm: 10.9.2.
+- Docker daemon initially unavailable. Requested Docker Desktop start; migration history check pending. No development database migrations will run before checksum verification.
+- Java CLI/tests/containers must use `-Duser.timezone=UTC` due to the confirmed PostgreSQL rejection of Asia/Calcutta.
+- No tests have run yet.
+
+### Decisions
+- One Spring Boot application; business packages remain beneath `com.siva.commerceflow`.
+- Preserve V1; additive numbered Flyway migrations only. Tests use disposable containers.
+- Use Spring Security resource-server JWT validation and Nimbus signing, not a custom JWT filter.
+- Official compatibility references: https://docs.spring.io/spring-boot/reference/testing/testcontainers.html and https://docs.spring.io/spring-security/reference/servlet/oauth2/resource-server/jwt.html (Boot documentation reports 4.1.1).
+
+### A/B implementation evidence
+- Docker Desktop started. Existing PostgreSQL was started without changing its volume.
+- Read development `flyway_schema_history`: V1 success, checksum `-1948444168`; local line-normalized CRC32 matches.
+- V1 SHA-256: `48E5B03AFE05CE1037F773F1BF61088D07D4FE4FE8E52DE8A4E550E6AA5B5D48`.
+- Added V2 catalogue/accounts schema; no new migration has been applied to development yet.
+- Implemented JPA products/categories, active browsing, filters/pages, normalized SKUs, security/JWT/BCrypt, dev-only admin provisioning, errors and correlation IDs.
+- Intentional API change: product listing returns `{content,page,size,totalElements,totalPages}`; create/detail preserve old fields and add category/status/timestamps. Product POST now requires ADMIN.
+- `./mvnw.cmd -B -ntp -DskipTests compile`: BUILD SUCCESS, 22 source files, Java 21.
+- `./mvnw.cmd -B -ntp test`: 4 tests passed, 0 failures/errors/skips, against disposable PostgreSQL 17.11. Initial test assertion mistakenly queried an unnormalized UUID SKU; corrected the assertion and reran successfully.
+- Coverage so far: fresh migrations/UTC, product persistence/normalization/deactivation, malformed requests, validation, 401/403, customer-only registration, BCrypt storage and concurrent duplicate SKU. More catalogue edge cases remain for the final suite.
+
+### Remaining
+A/B test verification and commit; C–H implementation and verification.
