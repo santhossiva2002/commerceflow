@@ -2,6 +2,10 @@ package com.siva.commerceflow;
 
 import com.siva.commerceflow.auth.*;
 import com.siva.commerceflow.catalog.*;
+import com.siva.commerceflow.cart.CartService;
+import com.siva.commerceflow.inventory.InventoryService;
+import com.siva.commerceflow.order.*;
+import com.siva.commerceflow.payment.SimulatedPaymentService;
 import java.math.BigDecimal;
 import java.security.SecureRandom;
 import java.util.*;
@@ -39,6 +43,11 @@ class CommerceflowApplicationTests {
     @Autowired AuthService auth;
     @Autowired ProductService products;
     @Autowired JdbcClient jdbc;
+    @Autowired CartService carts;
+    @Autowired InventoryService inventory;
+    @Autowired CheckoutService checkout;
+    @Autowired OrderService orders;
+    @Autowired org.springframework.transaction.support.TransactionTemplate transaction;
 
     String email() { return UUID.randomUUID() + "@example.test"; }
     String customer() { return auth.register(email(), "test-only-password").accessToken(); }
@@ -50,7 +59,7 @@ class CommerceflowApplicationTests {
     CreateProductRequest productRequest(String sku) { return new CreateProductRequest("Test product", sku, new BigDecimal("19.95"), null); }
 
     @Test void contextLoadsAndMigrationsApplyOnFreshPostgres() {
-        assertThat(jdbc.sql("select count(*) from flyway_schema_history where success").query(Long.class).single()).isEqualTo(2);
+        assertThat(jdbc.sql("select count(*) from flyway_schema_history where success").query(Long.class).single()).isEqualTo(3);
         assertThat(TimeZone.getDefault().getID()).isEqualTo("UTC");
     }
     @Test void catalogueValidationSecurityNormalizationAndDeactivation() throws Exception {
@@ -107,5 +116,155 @@ class CommerceflowApplicationTests {
             assertThat(List.of(first.get(15, TimeUnit.SECONDS), second.get(15, TimeUnit.SECONDS))).containsExactlyInAnyOrder(true, false);
         }
         assertThat(jdbc.sql("select count(*) from products where sku=?").param(sku.toUpperCase(Locale.ROOT)).query(Long.class).single()).isEqualTo(1);
+    }
+
+    long account() { return auth.register(email(), "test-only-password").id(); }
+    long stocked(long actor, int quantity) {
+        long id = products.createProduct(productRequest("STOCK-" + UUID.randomUUID())).id();
+        if (quantity > 0) inventory.adjust(id, quantity, "Test initial stock", actor);
+        return id;
+    }
+    CheckoutService.Request intent(long version, boolean success) {
+        return new CheckoutService.Request(version, success ? SimulatedPaymentService.Outcome.SUCCESS : SimulatedPaymentService.Outcome.FAILURE);
+    }
+
+    @Test void checkoutSnapshotsPricesAndReplaysLostResponseAfterCartClears() {
+        long user = account(), product = stocked(user, 4);
+        long version = carts.set(user, product, 2).version();
+        products.update(product, new CreateProductRequest("Authoritative name", "SNAP-" + UUID.randomUUID(), new BigDecimal("25.00"), null));
+        String key = UUID.randomUUID().toString();
+        var request = intent(version, true);
+        var first = checkout.checkout(user, key, request);
+        assertThat(first.total()).isEqualByComparingTo("50.00");
+        assertThat(first.status()).isEqualTo("CONFIRMED");
+        assertThat(carts.get(user).items()).isEmpty();
+        assertThat(inventory.get(product).available()).isEqualTo(2);
+        assertThat(inventory.get(product).reserved()).isZero();
+        products.update(product, new CreateProductRequest("Changed later", "LATER-" + UUID.randomUUID(), new BigDecimal("99.00"), null));
+        assertThat(orders.detail(first.id(), user, false).items().getFirst().name()).isEqualTo("Authoritative name");
+        orders.fulfil(first.id(), OrderService.Fulfilment.PROCESSING);
+        assertThat(checkout.checkout(user, key, request)).isEqualTo(first);
+        assertThatThrownBy(() -> checkout.checkout(user, key, intent(version, false)))
+                .isInstanceOf(org.springframework.web.server.ResponseStatusException.class).hasMessageContaining("different request");
+        assertThat(jdbc.sql("select count(*) from payments where order_id=?").param(first.id()).query(Long.class).single()).isEqualTo(1);
+        assertThat(jdbc.sql("select count(*) from outbox where aggregate_id=?").param(first.id()).query(Long.class).single()).isEqualTo(1);
+        assertThatThrownBy(() -> jdbc.sql("update order_items set name='mutated' where order_id=?").param(first.id()).update())
+                .isInstanceOf(org.springframework.dao.DataAccessException.class);
+    }
+
+    @Test void concurrentIdenticalCheckoutProducesOneOrderAndPayment() throws Exception {
+        long user = account(), product = stocked(user, 3);
+        var request = intent(carts.set(user, product, 1).version(), true);
+        String key = UUID.randomUUID().toString();
+        var start = new CountDownLatch(1);
+        try (var pool = Executors.newFixedThreadPool(2)) {
+            Callable<OrderService.Detail> run = () -> { start.await(); return checkout.checkout(user, key, request); };
+            var a = pool.submit(run); var b = pool.submit(run); start.countDown();
+            assertThat(a.get(15, TimeUnit.SECONDS)).isEqualTo(b.get(15, TimeUnit.SECONDS));
+        }
+        assertThat(jdbc.sql("select count(*) from orders where customer_id=?").param(user).query(Long.class).single()).isEqualTo(1);
+        assertThat(inventory.get(product).onHand()).isEqualTo(2);
+    }
+
+    @Test void finalUnitConcurrencyCannotOversellAcrossCustomers() throws Exception {
+        long first = account(), second = account(), product = stocked(first, 1);
+        var a = intent(carts.set(first, product, 1).version(), true);
+        var b = intent(carts.set(second, product, 1).version(), true);
+        var start = new CountDownLatch(1);
+        try (var pool = Executors.newFixedThreadPool(2)) {
+            var one = pool.submit(() -> checkoutResult(first, "same-key", a, start));
+            var two = pool.submit(() -> checkoutResult(second, "same-key", b, start)); start.countDown();
+            assertThat(List.of(one.get(15, TimeUnit.SECONDS), two.get(15, TimeUnit.SECONDS))).containsExactlyInAnyOrder("CONFIRMED", "CONFLICT");
+        }
+        assertThat(inventory.get(product).onHand()).isZero();
+        assertThat(inventory.get(product).reserved()).isZero();
+    }
+    String checkoutResult(long user, String key, CheckoutService.Request request, CountDownLatch start) throws Exception {
+        start.await();
+        try { return checkout.checkout(user, key, request).status(); }
+        catch (org.springframework.web.server.ResponseStatusException e) {
+            assertThat(e.getStatusCode().value()).isEqualTo(409); return "CONFLICT";
+        }
+    }
+
+    @Test void partialReservationRollbackAllowsSameKeyRetry() {
+        long user = account(), first = stocked(user, 2), last = stocked(user, 0);
+        carts.set(user, first, 1);
+        var request = intent(carts.set(user, last, 1).version(), true);
+        String key = UUID.randomUUID().toString();
+        assertThatThrownBy(() -> checkout.checkout(user, key, request)).hasMessageContaining("Insufficient stock");
+        assertThat(inventory.get(first).reserved()).isZero();
+        assertThat(inventory.get(first).onHand()).isEqualTo(2);
+        assertThat(jdbc.sql("select count(*) from orders where customer_id=?").param(user).query(Long.class).single()).isZero();
+        assertThat(jdbc.sql("select count(*) from checkout_requests where customer_id=?").param(user).query(Long.class).single()).isZero();
+        inventory.adjust(last, 1, "Restock for retry", user);
+        assertThat(checkout.checkout(user, key, request).status()).isEqualTo("CONFIRMED");
+    }
+
+    @Test void paymentFailureReleasesStockAndKeepsHistoryAndCart() {
+        long user = account(), product = stocked(user, 5);
+        var request = intent(carts.set(user, product, 2).version(), false);
+        String key = UUID.randomUUID().toString();
+        var failed = checkout.checkout(user, key, request);
+        assertThat(failed.status()).isEqualTo("PAYMENT_FAILED");
+        assertThat(failed.paymentStatus()).isEqualTo("FAILED");
+        assertThat(failed.history()).extracting(OrderService.History::status).containsExactly("PENDING_PAYMENT", "PAYMENT_FAILED");
+        assertThat(inventory.get(product).onHand()).isEqualTo(5);
+        assertThat(inventory.get(product).reserved()).isZero();
+        assertThat(carts.get(user).items()).hasSize(1);
+        assertThat(checkout.checkout(user, key, request)).isEqualTo(failed);
+        assertThat(checkout.checkout(user, UUID.randomUUID().toString(), intent(request.cartVersion(), true)).status()).isEqualTo("CONFIRMED");
+    }
+
+    @Test void cancellationIsIdempotentRestocksOnceAndStopsAtProcessing() {
+        long user = account(), product = stocked(user, 5);
+        var confirmed = checkout.checkout(user, "cancel-one", intent(carts.set(user, product, 2).version(), true));
+        var cancelled = orders.cancel(confirmed.id(), user);
+        assertThat(cancelled.status()).isEqualTo("CANCELLED");
+        assertThat(cancelled.paymentStatus()).isEqualTo("REFUNDED");
+        assertThat(orders.cancel(confirmed.id(), user)).isEqualTo(cancelled);
+        assertThat(inventory.get(product).onHand()).isEqualTo(5);
+        var second = checkout.checkout(user, "cancel-two", intent(carts.set(user, product, 1).version(), true));
+        assertThatThrownBy(() -> orders.fulfil(second.id(), OrderService.Fulfilment.SHIPPED)).hasMessageContaining("Invalid order");
+        orders.fulfil(second.id(), OrderService.Fulfilment.PROCESSING);
+        assertThatThrownBy(() -> orders.cancel(second.id(), user)).hasMessageContaining("Only confirmed");
+        orders.fulfil(second.id(), OrderService.Fulfilment.SHIPPED);
+        assertThat(orders.fulfil(second.id(), OrderService.Fulfilment.DELIVERED).status()).isEqualTo("DELIVERED");
+    }
+
+    @Test void cartAndOrderOwnershipAndCheckoutHeaderAreEnforced() throws Exception {
+        var owner = auth.register(email(), "test-only-password");
+        String other = customer();
+        long product = stocked(owner.id(), 5);
+        mvc.perform(put("/api/v1/cart/items/" + product).header("Authorization", "Bearer " + owner.accessToken())
+                .contentType("application/json").content("{\"quantity\":0}"))
+                .andExpect(status().isBadRequest());
+        var request = intent(carts.set(owner.id(), product, 1).version(), true);
+        mvc.perform(post("/api/v1/checkout").header("Authorization", "Bearer " + owner.accessToken())
+                .contentType("application/json").content(json.writeValueAsString(request))).andExpect(status().isBadRequest());
+        var order = checkout.checkout(owner.id(), "owned", request);
+        mvc.perform(get("/api/v1/orders/" + order.id()).header("Authorization", "Bearer " + other)).andExpect(status().isNotFound());
+        mvc.perform(post("/api/v1/orders/" + order.id() + "/cancel").header("Authorization", "Bearer " + other)).andExpect(status().isNotFound());
+        mvc.perform(get("/api/v1/cart").header("Authorization", "Bearer " + other)).andExpect(status().isOk()).andExpect(jsonPath("$.items").isEmpty());
+        mvc.perform(put("/api/v1/admin/orders/" + order.id() + "/status").header("Authorization", "Bearer " + other)
+                .contentType("application/json").content("{\"status\":\"PROCESSING\"}")).andExpect(status().isForbidden());
+    }
+
+    @Test void inProgressCheckoutHasBoundedLockWaitAndRetryWorks() throws Exception {
+        long user = account(), product = stocked(user, 1);
+        var request = intent(carts.set(user, product, 1).version(), true);
+        var locked = new CountDownLatch(1); var release = new CountDownLatch(1);
+        try (var pool = Executors.newSingleThreadExecutor()) {
+            var hold = pool.submit(() -> transaction.executeWithoutResult(tx -> {
+                carts.lock(user); locked.countDown();
+                try { if (!release.await(15, TimeUnit.SECONDS)) throw new IllegalStateException("Test lock wait exceeded"); }
+                catch (InterruptedException e) { Thread.currentThread().interrupt(); throw new RuntimeException(e); }
+            }));
+            assertThat(locked.await(5, TimeUnit.SECONDS)).isTrue();
+            try { assertThatThrownBy(() -> checkout.checkout(user, "in-progress", request)).isInstanceOf(org.springframework.dao.PessimisticLockingFailureException.class); }
+            finally { release.countDown(); }
+            hold.get(5, TimeUnit.SECONDS);
+        }
+        assertThat(checkout.checkout(user, "in-progress", request).status()).isEqualTo("CONFIRMED");
     }
 }

@@ -39,5 +39,16 @@ This is an implementation log, not a claim that the full project is verified.
 - `./mvnw.cmd -B -ntp test`: 4 tests passed, 0 failures/errors/skips, against disposable PostgreSQL 17.11. Initial test assertion mistakenly queried an unnormalized UUID SKU; corrected the assertion and reran successfully.
 - Coverage so far: fresh migrations/UTC, product persistence/normalization/deactivation, malformed requests, validation, 401/403, customer-only registration, BCrypt storage and concurrent duplicate SKU. More catalogue edge cases remain for the final suite.
 
+### C/D implementation
+- A/B checkpoint committed locally as `9c97fe2` after staged-diff review; `.env` excluded.
+- Added V3 for persistent carts, inventory/audit, orders/snapshots/history, local payments, checkout outcomes, outbox and notification storage.
+- JPA remains the catalogue persistence mechanism. Spring JdbcClient expresses PostgreSQL lock/conditional-update operations in commerce modules, participating in the same Spring transaction manager.
+- Checkout lock order: customer cart -> ascending product IDs -> ascending inventory IDs. Cancellation: customer cart -> order -> ascending inventory IDs. Fulfilment locks only the order; stock adjustment locks only inventory. All lock waits are bounded at three seconds.
+- Successful payment commits stock and clears cart. Failure releases reservation, retains cart/order/payment history and stores the stable failed outcome. Only CONFIRMED orders can cancel; cancellation simulates refund and restocks once. Processing prevents cancellation.
+- Retry fingerprint is versioned explicit intent (cartVersion/paymentOutcome), scoped to customer/key. Existing outcomes are checked before current cart version. A rolled-back attempt has no durable outcome and can retry the same key.
+- No external payment/email integration. The local mock is intentionally transactional; a real provider needs an asynchronous state machine, provider idempotency and reconciliation.
+- `./mvnw.cmd -B -ntp test`: 12 passed, 0 failures/errors/skips (31.192 seconds). Tests cover stock races, same-key concurrent checkout, lost response replay, immutable snapshots, authoritative repricing, partial rollback/retry, payment compensation, cancellation/fulfilment, ownership and bounded in-progress wait.
+- The lock-wait test exposed PostgreSQL 55P03 being translated as a generic SQLException. Configured Spring's database-specific `SQLErrorCodeSQLExceptionTranslator` in `JdbcConfiguration`; the full suite passed after the fix. Reference: https://github.com/spring-projects/spring-framework/blob/main/spring-jdbc/src/main/resources/org/springframework/jdbc/support/sql-error-codes.xml.
+
 ### Remaining
-A/B test verification and commit; C–H implementation and verification.
+C/D verification and commit; E–H implementation and verification.

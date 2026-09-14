@@ -34,6 +34,28 @@ Interview: **What does a JWT signature guarantee?** Integrity and authenticity w
 
 Exercise: call product POST without a token, with a customer token and with an admin token. Try adding `role: ADMIN` to registration; unknown request fields are rejected.
 
+## 4. Cart and inventory
+
+Read `CartController.set`, `CartService.set`, `lock` and `snapshot`. The JWT subject selects the cart; request JSON never selects the owner. Each mutation advances a version while holding a PostgreSQL cart-row lock. Cart items are unique by customer/product and quantities are 1–99. Totals are previews and items reserve no stock.
+
+Read `InventoryService.adjust`, `reserve`, `finish` and `restock`. A database trigger initializes inventory at zero for every inserted product. Stock changes append an audit row with actor, action and reason. The conditional reservation update plus PostgreSQL row locks and CHECK constraints prevent overselling across application instances.
+
+Interview: **Why lock in an agreed order?** Multi-product operations that acquire locks in opposite orders can deadlock. Checkout locks products in ascending ID order, then inventory in ascending ID order. Follow-up: why must lock timeout and transaction retry be considered even with a consistent order?
+
+Exercise: set inventory to one unit and run two independent customer checkouts concurrently. Read `finalUnitConcurrencyCannotOversellAcrossCustomers`; explain why one transaction rolls back.
+
+## 5. Checkout, payment and safe retries
+
+Follow `OrderController.checkout` -> `CheckoutService.checkout` -> `CartService.lock` -> product locks -> `InventoryService.reserve` -> `SimulatedPaymentService.pay` -> `InventoryService.finish` -> `OrderService.transition` -> `OutboxWriter.append`. The same transaction writes the immutable order-item snapshots, audit/history and retry outcome.
+
+`CheckoutService.fingerprint` hashes a versioned canonical string containing submitted cart version and payment outcome. It does not hash the mutable cart on retry. The `(customer_id,idempotency_key)` primary key scopes retries. The cart lock serializes concurrent attempts; a three-second lock timeout returns a retriable conflict. Completed retries return their stored initial response even if fulfilment subsequently changes the order. Insufficient-stock failures roll back all business writes, so the key can be retried after restock.
+
+The deterministic mock either commits stock or releases its reservation. Failure retains cart and history. Successful checkout clears cart. `OrderService.cancel` permits only CONFIRMED orders, refunds locally and restocks once; PROCESSING -> SHIPPED -> DELIVERED are administrator transitions.
+
+Interview: **Does this transaction model work unchanged with a real payment network?** No. A database rollback cannot undo a remote charge. Use provider idempotency, durable pending states, outbox-driven work, webhooks and reconciliation. Follow-up: how would reservation expiry interact with a late successful payment?
+
+Exercises: deliberately lose a successful response and resend the same key/body; change the payment choice while reusing the key; fail payment and check the stock audit; rename/reprice a product after ordering and inspect the immutable snapshot. Read the corresponding integration tests before predicting each result.
+
 ## Later chapters
 
-Cart/stock/checkout, idempotency, outbox/notifications, cache, frontend flows and the five-minute demo will be documented as their actual implementations are completed.
+Outbox/notifications, cache, frontend flows and the five-minute demo will be documented as their actual implementations are completed.
