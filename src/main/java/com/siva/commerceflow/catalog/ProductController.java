@@ -10,7 +10,8 @@ import org.springframework.web.bind.annotation.*;
 @RequestMapping("/api/v1/products")
 public class ProductController {
     private final ProductService products;
-    public ProductController(ProductService products) { this.products = products; }
+    private final ProductDetailReader details;
+    public ProductController(ProductService products, ProductDetailReader details) { this.products = products; this.details = details; }
     @GetMapping
     public PageResponse<ProductResponse> list(@RequestParam(defaultValue = "") String search,
             @RequestParam(required = false) Long categoryId,
@@ -19,7 +20,7 @@ public class ProductController {
             @RequestParam(defaultValue = "id") String sort) {
         return products.browse(search, categoryId, minPrice, maxPrice, page, size, sort, false);
     }
-    @GetMapping("/{id}") public ProductResponse detail(@PathVariable Long id) { return products.getProductById(id); }
+    @GetMapping("/{id}") public ProductResponse detail(@PathVariable Long id) { return details.get(id); }
     @PostMapping
     public ResponseEntity<ProductResponse> create(@Valid @RequestBody CreateProductRequest request) {
         var product = products.createProduct(request);

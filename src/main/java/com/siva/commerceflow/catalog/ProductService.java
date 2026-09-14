@@ -17,7 +17,7 @@ public class ProductService {
     private final ProductRepository products;
     private final CategoryRepository categories;
     private final ApplicationEventPublisher events;
-    public record ProductChanged(Long id) {}
+    public record ProductChanged(Long id, long previousVersion) {}
     public ProductService(ProductRepository products, CategoryRepository categories, ApplicationEventPublisher events) {
         this.products = products; this.categories = categories; this.events = events;
     }
@@ -60,17 +60,19 @@ public class ProductService {
     @Transactional
     public ProductResponse update(Long id, CreateProductRequest request) {
         var product = products.lockById(id).orElseThrow(ProductService::notFound);
+        long previousVersion = product.getVersion();
         product.update(request.name().strip(), normalizeSku(request.sku()), request.price(), category(request.categoryId()));
         products.flush();
-        events.publishEvent(new ProductChanged(id));
+        events.publishEvent(new ProductChanged(id, previousVersion));
         return ProductResponse.from(product);
     }
     @Transactional
     public void deactivate(Long id) {
         var product = products.lockById(id).orElseThrow(ProductService::notFound);
+        long previousVersion = product.getVersion();
         product.deactivate();
         products.flush();
-        events.publishEvent(new ProductChanged(id));
+        events.publishEvent(new ProductChanged(id, previousVersion));
     }
     private Category category(Long id) {
         return (id == null ? categories.findBySlug("uncategorized") : categories.findById(id))

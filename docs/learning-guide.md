@@ -56,6 +56,27 @@ Interview: **Does this transaction model work unchanged with a real payment netw
 
 Exercises: deliberately lose a successful response and resend the same key/body; change the payment choice while reusing the key; fail payment and check the stock audit; rename/reprice a product after ordering and inspect the immutable snapshot. Read the corresponding integration tests before predicting each result.
 
+## 6. Durable asynchronous notifications
+
+Read `OutboxWriter.append`, `OutboxScheduler.publishBatch`, `OutboxPublisher.publishNext`, `NotificationConsumer.accept` and `MessagingConfig.kafkaErrorHandler`.
+The checkout transaction persists a versioned event carrying only event/order/customer IDs, type and timestamp. Publishing runs outside the HTTP checkout. SKIP LOCKED lets multiple workers claim different rows. Kafka acknowledgement precedes marking the row complete; a crash in between produces a duplicate. Delivery is at least once, not end-to-end exactly once.
+
+The notification insert uses event ID as its primary key and ON CONFLICT DO NOTHING. There is no separate marker that could commit without the notification. Invalid/failed consumption gets bounded retries and a dead-letter topic. If Kafka remains down, five failed producer attempts park the durable outbox row; an administrator can retry it through `OutboxAdminController.retry` after recovery.
+
+Interview: **Why not publish to Kafka directly in checkout?** Database and broker operations cannot be made atomic merely by placing both calls in one Java method. Follow-up: how could you preserve per-aggregate event order if more event types were added? The current two event types represent mutually exclusive initial payment outcomes; no general cross-event ordering guarantee is claimed.
+
+Exercise: stop only the local Kafka service, checkout, inspect pending outbox, restart Kafka and observe a notification. Repeat an event and check that notification count stays one. Never clear the development database to demonstrate recovery.
+
+## 7. Caching with PostgreSQL as authority
+
+Read `ProductDetailReader.get`, `invalidate` and `statistics`. A version/active query selects a versioned Redis key; a hit avoids loading the full product entity. Cache errors are counted and fall back to PostgreSQL. Post-commit eviction removes the previous key; rollback does not evict. Keys also expire after 60 seconds.
+
+A request that overlaps an update may return the version it observed before that update committed. A later request observes the new database revision even if Redis eviction failed. This adds a small SQL read to hits and deliberately favors correctness over maximum cache throughput. Out-of-band SQL writes must advance the product version or can leave cached content stale until TTL. Checkout reads locked PostgreSQL product rows directly.
+
+Interview: **Why can a naive delete-on-update cache still be stale?** A concurrent reader may fetch old data, wait for deletion and then repopulate it. Follow-up: explain why the versioned-key strategy limits that race. Read `MessagingCacheTests.redisHitMissTtlCommitInvalidationAndRollback` and the Redis outage test.
+
+Exercise: fetch the same product twice and inspect `/api/v1/admin/cache/stats`. Record actual hits/misses; do not infer a performance percentage from these counts.
+
 ## Later chapters
 
-Outbox/notifications, cache, frontend flows and the five-minute demo will be documented as their actual implementations are completed.
+Frontend flows and the five-minute demo will be documented as their actual implementations are completed.

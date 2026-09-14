@@ -51,4 +51,12 @@ This is an implementation log, not a claim that the full project is verified.
 - The lock-wait test exposed PostgreSQL 55P03 being translated as a generic SQLException. Configured Spring's database-specific `SQLErrorCodeSQLExceptionTranslator` in `JdbcConfiguration`; the full suite passed after the fix. Reference: https://github.com/spring-projects/spring-framework/blob/main/spring-jdbc/src/main/resources/org/springframework/jdbc/support/sql-error-codes.xml.
 
 ### Remaining
-C/D verification and commit; E–H implementation and verification.
+E/F verification and commit; G/H implementation and verification.
+
+### E/F implementation
+- C/D checkpoint committed locally as `87539a9` with 12 passing tests.
+- Outbox publisher locks one pending event with SKIP LOCKED, awaits broker acknowledgement and then records completion. A scheduler handles bounded batches. Failure attempts/backoff persist; five failures park the row for an explicit ADMIN retry.
+- Kafka consumer inserts the notification with event-ID uniqueness in the same database transaction; insertion itself is the deduplication marker. Three consumer attempts lead to a DLT; failed DLT delivery retains the source record for recovery.
+- Product cache uses 60-second TTL and a PostgreSQL active/version check before each lookup. It avoids a full JPA load on hits, not all SQL. Versioned keys prevent stale refill becoming visible on subsequent reads. Eviction runs only after transaction commit. Redis failures fall back to PostgreSQL; checkout never uses cache.
+- `./mvnw.cmd -B -ntp test`: 17 tests passed, 0 failures/errors/skips (1m10s), including five real Kafka/Redis integration tests for crash-window duplication, atomic consumer rollback/dedup, DLT, TTL/commit/rollback invalidation and Redis outage. Cache test observed exactly one hit from a repeated read and misses after expiry/update. Producer outage/parking and full process restart checks remain for the final verification batch.
+- Official references: https://docs.spring.io/spring-kafka/reference/kafka/annotation-error-handling.html and https://docs.spring.io/spring-framework/reference/data-access/transaction/event.html.
