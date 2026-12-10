@@ -1,6 +1,7 @@
 package com.siva.commerceflow.cart;
 
 import com.siva.commerceflow.catalog.ProductService;
+import com.siva.commerceflow.inventory.InventoryService;
 import java.math.BigDecimal;
 import java.util.List;
 import org.springframework.http.HttpStatus;
@@ -12,8 +13,9 @@ import org.springframework.web.server.ResponseStatusException;
 @Service
 public class CartService {
     private final JdbcClient jdbc;
-    public CartService(JdbcClient jdbc) { this.jdbc = jdbc; }
-    public record Item(Long productId, String name, String sku, BigDecimal price, int quantity, boolean active) {
+    private final InventoryService inventory;
+    public CartService(JdbcClient jdbc, InventoryService inventory) { this.jdbc = jdbc; this.inventory = inventory; }
+    public record Item(Long productId, String name, String sku, BigDecimal price, int quantity, boolean active, int availableQuantity) {
         public BigDecimal subtotal() { return price.multiply(BigDecimal.valueOf(quantity)); }
     }
     public record Cart(long version, List<Item> items, BigDecimal total, String currency) {}
@@ -31,8 +33,20 @@ public class CartService {
     public Cart set(long customerId, long productId, int quantity) {
         if (quantity < 1 || quantity > 99) throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Quantity must be between 1 and 99");
         long version = lock(customerId);
-        if (!jdbc.sql("select active from products where id=?").param(productId).query(Boolean.class).optional().orElse(false))
-            throw ProductService.notFound();
+        // Match checkout's lock order: cart, product, inventory. A cart never reserves stock.
+        boolean active = jdbc.sql("select active from products where id=? for update").param(productId)
+                .query(Boolean.class).optional().orElseThrow(ProductService::notFound);
+        int current = jdbc.sql("select quantity from cart_items where customer_id=? and product_id=?")
+                .params(customerId, productId).query(Integer.class).optional().orElse(0);
+        if (quantity == current) return snapshot(customerId, version);
+        // Existing items can always be reduced, even after stock drops or deactivation.
+        if (quantity > current) {
+            if (!active) throw ProductService.notFound();
+            inventory.lock(productId);
+            int available = inventory.get(productId).available();
+            if (quantity > available) throw new ResponseStatusException(HttpStatus.CONFLICT,
+                    available == 0 ? "Out of stock." : "Only " + available + " left.");
+        }
         long count = jdbc.sql("select count(*) from cart_items where customer_id=? and product_id<>?")
                 .params(customerId, productId).query(Long.class).single();
         if (count >= 50) throw new ResponseStatusException(HttpStatus.CONFLICT, "Cart is limited to 50 products");
@@ -50,8 +64,9 @@ public class CartService {
     }
     public List<Item> items(long customerId) {
         return jdbc.sql("""
-                select p.id product_id,p.name,p.sku,p.price,c.quantity,p.active
+                select p.id product_id,p.name,p.sku,p.price,c.quantity,p.active,i.on_hand-i.reserved available_quantity
                 from cart_items c join products p on p.id=c.product_id
+                join inventory i on i.product_id=p.id
                 where c.customer_id=? order by p.id
                 """).param(customerId).query(Item.class).list();
     }

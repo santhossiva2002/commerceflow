@@ -1,6 +1,7 @@
 package com.siva.commerceflow.catalog;
 
 import com.siva.commerceflow.common.api.PageResponse;
+import com.siva.commerceflow.inventory.InventoryService;
 import java.math.BigDecimal;
 import java.util.*;
 import org.springframework.context.ApplicationEventPublisher;
@@ -17,9 +18,10 @@ public class ProductService {
     private final ProductRepository products;
     private final CategoryRepository categories;
     private final ApplicationEventPublisher events;
+    private final InventoryService inventory;
     public record ProductChanged(Long id, long previousVersion) {}
-    public ProductService(ProductRepository products, CategoryRepository categories, ApplicationEventPublisher events) {
-        this.products = products; this.categories = categories; this.events = events;
+    public ProductService(ProductRepository products, CategoryRepository categories, ApplicationEventPublisher events, InventoryService inventory) {
+        this.products = products; this.categories = categories; this.events = events; this.inventory = inventory;
     }
     public PageResponse<ProductResponse> browse(String search, Long categoryId, BigDecimal minPrice,
             BigDecimal maxPrice, int page, int size, String sort, boolean includeInactive) {
@@ -47,14 +49,16 @@ public class ProductService {
             }
             return cb.and(predicates.toArray(jakarta.persistence.criteria.Predicate[]::new));
         };
-        return PageResponse.from(products.findAll(spec, PageRequest.of(page, size, ordering)).map(ProductResponse::from));
+        var result = products.findAll(spec, PageRequest.of(page, size, ordering));
+        var available = inventory.availableQuantities(result.getContent().stream().map(Product::getId).toList());
+        return PageResponse.from(result.map(p -> ProductResponse.from(p, available.getOrDefault(p.getId(), 0))));
     }
     public ProductResponse getProductById(Long id) {
-        return ProductResponse.from(products.findById(id).filter(Product::isActive).orElseThrow(ProductService::notFound));
+        return response(products.findById(id).filter(Product::isActive).orElseThrow(ProductService::notFound));
     }
     @Transactional
     public ProductResponse createProduct(CreateProductRequest request) {
-        return ProductResponse.from(products.saveAndFlush(new Product(request.name().strip(), normalizeSku(request.sku()),
+        return response(products.saveAndFlush(new Product(request.name().strip(), normalizeSku(request.sku()),
                 request.price(), category(request.categoryId()))));
     }
     @Transactional
@@ -64,7 +68,7 @@ public class ProductService {
         product.update(request.name().strip(), normalizeSku(request.sku()), request.price(), category(request.categoryId()));
         products.flush();
         events.publishEvent(new ProductChanged(id, previousVersion));
-        return ProductResponse.from(product);
+        return response(product);
     }
     @Transactional
     public void deactivate(Long id) {
@@ -73,6 +77,9 @@ public class ProductService {
         product.deactivate();
         products.flush();
         events.publishEvent(new ProductChanged(id, previousVersion));
+    }
+    private ProductResponse response(Product product) {
+        return ProductResponse.from(product, inventory.get(product.getId()).available());
     }
     private Category category(Long id) {
         return (id == null ? categories.findBySlug("uncategorized") : categories.findById(id))

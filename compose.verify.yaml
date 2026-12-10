@@ -11,6 +11,6 @@ services:
   api:
     ports: !override ["127.0.0.1:18080:8080"]
     environment:
-      CORS_ORIGINS: http://localhost:18081
+      CORS_ORIGINS: http://localhost:18081,http://127.0.0.1:18081
   frontend:
     ports: !override ["127.0.0.1:18081:80"]

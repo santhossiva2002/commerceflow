@@ -55,6 +55,7 @@ class MessagingCacheTests {
     @Autowired CartService carts;
     @Autowired InventoryService inventory;
     @Autowired CheckoutService checkout;
+    @Autowired OrderService orders;
     @Autowired OutboxPublisher publisher;
     @Autowired NotificationConsumer notifications;
     @Autowired KafkaTemplate<String, String> kafka;
@@ -166,6 +167,30 @@ class MessagingCacheTests {
         await().atMost(Duration.ofSeconds(10)).untilAsserted(() -> {
             try (var connection = redis.getConnectionFactory().getConnection()) { assertThat(connection.ping()).isEqualTo("PONG"); }
         });
+    }
+
+    @Test void cachedProductAlwaysShowsLiveAvailabilityAcrossRestockSaleAndCancellation() {
+        long user = auth.register(UUID.randomUUID() + "@example.test", "test-only-password").id();
+        long id = product();
+        assertThat(cache.get(id).availableQuantity()).isZero();
+        String key = "commerceflow:product:" + id + ":v0";
+        // Keep the stale zero-stock payload alive throughout this test; no TTL or eviction rescue.
+        redis.expire(key, Duration.ofMinutes(5));
+        String cached = redis.opsForValue().get(key);
+        double hits = cache.statistics().get("hit");
+        inventory.adjust(id, 1, "Restock cached product", user);
+        assertThat(cache.get(id).availableQuantity()).isEqualTo(1);
+        var request = new CheckoutService.Request(carts.set(user, id, 1).version(), SimulatedPaymentService.Outcome.SUCCESS);
+        String checkoutKey = UUID.randomUUID().toString();
+        var order = checkout.checkout(user, checkoutKey, request);
+        assertThat(cache.get(id).availableQuantity()).isZero();
+        assertThat(checkout.checkout(user, checkoutKey, request)).isEqualTo(order);
+        orders.cancel(order.id(), user);
+        assertThat(cache.get(id).availableQuantity()).isEqualTo(1);
+        inventory.adjust(id, -1, "Remove final available unit", user);
+        assertThat(cache.get(id).availableQuantity()).isZero();
+        assertThat(cache.statistics().get("hit")).isEqualTo(hits + 4);
+        assertThat(redis.opsForValue().get(key)).isEqualTo(cached);
     }
 
     @Test void producerOutageParksAfterFiveAttemptsAndExplicitRetryRecovers() {

@@ -95,7 +95,7 @@ test('complete customer/admin journey, failed payment, lost-response retry and o
   expect(request.headers()['idempotency-key']).toBe(savedKey);
   expect(request.postData()).toBe(savedBody);
   await expect(page.getByRole('heading',{name:'confirmed',exact:true})).toBeVisible();
-  await expect(page.getByRole('status')).toContainText(orderId);
+  await expect(page.getByRole('status').filter({hasText:orderId})).toBeVisible();
   await page.getByRole('link',{name:'Orders',exact:true}).click();
   await expect(page.getByRole('heading',{name:'Order '+orderId.slice(0,8),exact:true})).toBeVisible();
   await page.getByRole('heading',{name:'Order '+orderId.slice(0,8),exact:true}).getByRole('link').click();

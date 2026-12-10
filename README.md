@@ -109,7 +109,9 @@ Business packages live under `com.siva.commerceflow`: `auth`, `catalog`, `cart`,
 
 **Events:** `order-confirmed.v1` / `payment-failed.v1` carry event/order/customer IDs, version, type and timestamp. The outbox survives restart. Publish-ACK/DB-completion crashes can duplicate messages; notification insertion itself is the atomic event-ID dedup marker. This is **at-least-once delivery**, not end-to-end exactly once. Consumer failures get three attempts then `commerceflow.orders.v1.DLT`; a failed DLT send does not discard the source record. Five failed producer attempts park the durable outbox row for explicit admin retry. No automatic DLT replay is claimed.
 
-**Cache:** product detail uses a 60-second Redis TTL, versioned keys, and eviction after commit. A small PostgreSQL active/version query remains on each cache hit, preventing a failed eviction from exposing a deactivated product. Hits avoid the full JPA read, not all SQL. Redis failures fall back to PostgreSQL. Overlapping reads may observe pre-update values; out-of-band SQL must advance `version` or content can remain stale until TTL. Checkout never uses cached prices or inventory. Admin cache counters show observed hits/misses/errors; no performance percentage is claimed.
+**Availability:** active sold-out products stay in the catalogue. Product and cart responses expose `availableQuantity` from PostgreSQL `inventory.on_hand - inventory.reserved`. Cards and product pages show stock badges; sold-out products cannot be added. Cart additions/increases lock and check current inventory, returning 409 with `Out of stock.` or `Only N left.` without changing the cart or its version. Existing quantities can still be reduced or removed when stock drops; setting the same quantity is a no-op. Carts do not reserve stock. Checkout retains its transactional stock check because another buyer can purchase the same units first.
+
+**Cache:** product detail uses a 60-second Redis TTL, versioned keys, and eviction after commit. A small PostgreSQL active/version/availability query remains on each cache hit, preventing a failed eviction from exposing a deactivated product and replacing cached stock with current sellable quantity. Stock adjustments, sales and cancellations do not wait for the cache TTL. Hits avoid the full JPA read, not all SQL. Redis failures fall back to PostgreSQL. Overlapping reads may observe pre-update values; out-of-band SQL must advance `version` or product content can remain stale until TTL. Checkout never uses cached prices or inventory. Admin cache counters show observed hits/misses/errors; no performance percentage is claimed.
 
 ## API reference
 
@@ -128,7 +130,7 @@ Base path: `/api/v1`. JSON errors use `{status,message,fieldErrors}`; validation
 | DELETE `/products/{id}` | ADMIN: deactivate (204), retains history |
 | GET `/admin/products` | ADMIN: paginated products including inactive |
 | GET `/cart` | Authenticated customer's cart/version/preview total |
-| PUT `/cart/items/{productId}`; DELETE same | Own cart; PUT: `quantity` (1–99); maximum 50 distinct products |
+| PUT `/cart/items/{productId}`; DELETE same | Own cart; PUT: `quantity` (1–99); additions/increases cannot exceed current availability (409); reductions/removal remain allowed; maximum 50 distinct products |
 | GET `/admin/inventory/{productId}` | ADMIN stock counts |
 | POST `/admin/inventory/{productId}/adjustments` | ADMIN: nonzero `delta` (±1,000,000), nonblank `reason` |
 | POST `/checkout` | Authenticated: `cartVersion,paymentOutcome` (SUCCESS/FAILURE), Idempotency-Key header; order result (201/Location) |
@@ -140,7 +142,7 @@ Base path: `/api/v1`. JSON errors use `{status,message,fieldErrors}`; validation
 | GET `/admin/outbox`; POST `/admin/outbox/{eventId}/retry` | ADMIN: latest 100 pending/parked events; explicit retry |
 | GET `/admin/cache/stats` | ADMIN cache counters for this application process |
 
-Pages use `{content,page,size,totalElements,totalPages}`, zero-based page 0–10,000, size 1–100. Product sorts: `id`, `price`, `-price`, `name`, `-createdAt`, with stable ID tie-breaks. This intentionally replaces the original unbounded product array. Existing product response fields `id,name,sku,price` remain; category/status/timestamps are added. Names/SKUs are stripped; SKUs become uppercase and are unique in PostgreSQL.
+Pages use `{content,page,size,totalElements,totalPages}`, zero-based page 0–10,000, size 1–100. Product sorts: `id`, `price`, `-price`, `name`, `-createdAt`, with stable ID tie-breaks. This intentionally replaces the original unbounded product array. Existing product response fields `id,name,sku,price` remain; category/status/timestamps and `availableQuantity` are added. Names/SKUs are stripped; SKUs become uppercase and are unique in PostgreSQL.
 
 Example public request:
 

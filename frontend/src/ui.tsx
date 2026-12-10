@@ -2,6 +2,10 @@ import { useEffect, useState } from 'react';
 import { ApiFailure, api } from './api';
 export const money = (amount: number) => new Intl.NumberFormat('en-IN', { style: 'currency', currency: 'INR' }).format(amount);
 export const human = (text: string) => text.toLowerCase().replaceAll('_', ' ');
+export const stockMessage = (available: number) => available === 0 ? 'Out of stock.' : `Only ${available} left.`;
+export function StockBadge({ available }: { available: number }) {
+  return <span className={'badge stock ' + (available > 0 ? 'in-stock' : 'out-of-stock')}>{available > 0 ? 'In stock' : 'Out of stock'}</span>;
+}
 export function ErrorMessage({ error }: { error: unknown }) {
   if (!error) return null;
   const message = error instanceof Error ? error.message : 'Something went wrong.';

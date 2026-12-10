@@ -188,9 +188,10 @@ class CommerceflowApplicationTests {
     }
 
     @Test void partialReservationRollbackAllowsSameKeyRetry() {
-        long user = account(), first = stocked(user, 2), last = stocked(user, 0);
+        long user = account(), first = stocked(user, 2), last = stocked(user, 1);
         carts.set(user, first, 1);
         var request = intent(carts.set(user, last, 1).version(), true);
+        inventory.adjust(last, -1, "Stock changed after adding to cart", user);
         String key = UUID.randomUUID().toString();
         assertThatThrownBy(() -> checkout.checkout(user, key, request)).hasMessageContaining("Insufficient stock");
         assertThat(inventory.get(first).reserved()).isZero();
@@ -199,6 +200,99 @@ class CommerceflowApplicationTests {
         assertThat(jdbc.sql("select count(*) from checkout_requests where customer_id=?").param(user).query(Long.class).single()).isZero();
         inventory.adjust(last, 1, "Restock for retry", user);
         assertThat(checkout.checkout(user, key, request).status()).isEqualTo("CONFIRMED");
+    }
+
+    void availability(long product, int expected) throws Exception {
+        mvc.perform(get("/api/v1/products/" + product)).andExpect(status().isOk())
+                .andExpect(jsonPath("$.active").value(true)).andExpect(jsonPath("$.availableQuantity").value(expected));
+        String sku = products.getProductById(product).sku();
+        mvc.perform(get("/api/v1/products").param("search", sku)).andExpect(status().isOk())
+                .andExpect(jsonPath("$.totalElements").value(1))
+                .andExpect(jsonPath("$.content[0].id").value(product))
+                .andExpect(jsonPath("$.content[0].availableQuantity").value(expected));
+    }
+
+    @Test void stockAvailabilityApiRejectsWithoutMutationAndReplaysCheckoutAfterSelloutAndRestock() throws Exception {
+        var buyer = auth.register(email(), "test-only-password");
+        long product = stocked(buyer.id(), 0);
+        String bearer = "Bearer " + buyer.accessToken(), path = "/api/v1/cart/items/" + product;
+        var empty = carts.get(buyer.id());
+        availability(product, 0);
+        mvc.perform(put(path).header("Authorization", bearer).contentType("application/json").content("{\"quantity\":1}"))
+                .andExpect(status().isConflict()).andExpect(jsonPath("$.status").value(409))
+                .andExpect(jsonPath("$.message").value("Out of stock."));
+        assertThat(carts.get(buyer.id())).isEqualTo(empty);
+        inventory.adjust(product, 1, "Restock sold-out product", buyer.id());
+        availability(product, 1);
+        mvc.perform(put(path).header("Authorization", bearer).contentType("application/json").content("{\"quantity\":2}"))
+                .andExpect(status().isConflict()).andExpect(jsonPath("$.message").value("Only 1 left."));
+        assertThat(carts.get(buyer.id())).isEqualTo(empty);
+        mvc.perform(put(path).header("Authorization", bearer).contentType("application/json").content("{\"quantity\":1}"))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.items[0].quantity").value(1))
+                .andExpect(jsonPath("$.items[0].availableQuantity").value(1));
+        // A second buyer can also add the last unit: carts do not reserve it.
+        long other = account();
+        carts.set(other, product, 1);
+        assertThat(inventory.get(product).reserved()).isZero();
+        var request = intent(carts.get(buyer.id()).version(), true);
+        String body = json.writeValueAsString(request), key = UUID.randomUUID().toString();
+        var first = mvc.perform(post("/api/v1/checkout").header("Authorization", bearer).header("Idempotency-Key", key)
+                .contentType("application/json").content(body)).andExpect(status().isCreated())
+                .andExpect(jsonPath("$.status").value("CONFIRMED")).andReturn().getResponse().getContentAsString();
+        availability(product, 0);
+        assertThatThrownBy(() -> checkout.checkout(other, "stale-cart", intent(carts.get(other).version(), true)))
+                .hasMessageContaining("Insufficient stock");
+        mvc.perform(post("/api/v1/checkout").header("Authorization", bearer).header("Idempotency-Key", key)
+                .contentType("application/json").content(body)).andExpect(status().isCreated()).andExpect(content().json(first));
+        assertThat(carts.get(buyer.id()).items()).isEmpty();
+        inventory.adjust(product, 1, "Restock after completed sale", buyer.id());
+        availability(product, 1);
+        mvc.perform(put(path).header("Authorization", bearer).contentType("application/json").content("{\"quantity\":1}"))
+                .andExpect(status().isOk());
+        var newCart = carts.get(buyer.id());
+        // Replaying the original checkout must not consume the newly populated cart or stock.
+        mvc.perform(post("/api/v1/checkout").header("Authorization", bearer).header("Idempotency-Key", key)
+                .contentType("application/json").content(body)).andExpect(status().isCreated()).andExpect(content().json(first));
+        assertThat(carts.get(buyer.id())).isEqualTo(newCart);
+        availability(product, 1);
+    }
+
+    @Test void cartAllowsReductionsAndRemovalAfterStockDropsWithoutReservingOrClamping() throws Exception {
+        var buyer = auth.register(email(), "test-only-password");
+        long product = stocked(buyer.id(), 3);
+        carts.set(buyer.id(), product, 3);
+        inventory.adjust(product, -3, "Stock dropped after cart was filled", buyer.id());
+        String bearer = "Bearer " + buyer.accessToken(), path = "/api/v1/cart/items/" + product;
+        var before = carts.get(buyer.id());
+        mvc.perform(put(path).header("Authorization", bearer).contentType("application/json").content("{\"quantity\":4}"))
+                .andExpect(status().isConflict()).andExpect(jsonPath("$.message").value("Out of stock."));
+        assertThat(carts.get(buyer.id())).isEqualTo(before);
+        mvc.perform(put(path).header("Authorization", bearer).contentType("application/json").content("{\"quantity\":2}"))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.items[0].quantity").value(2))
+                .andExpect(jsonPath("$.items[0].availableQuantity").value(0));
+        var reduced = carts.get(buyer.id());
+        assertThat(carts.set(buyer.id(), product, 2)).isEqualTo(reduced);
+        products.deactivate(product);
+        mvc.perform(put(path).header("Authorization", bearer).contentType("application/json").content("{\"quantity\":1}"))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.items[0].quantity").value(1));
+        mvc.perform(delete(path).header("Authorization", bearer)).andExpect(status().isOk())
+                .andExpect(jsonPath("$.items").isEmpty());
+        assertThat(inventory.get(product).onHand()).isZero();
+        assertThat(inventory.get(product).reserved()).isZero();
+    }
+
+    @Test void catalogueAndCartUseSellableQuantityExcludingReservations() throws Exception {
+        var buyer = auth.register(email(), "test-only-password");
+        long product = stocked(buyer.id(), 3);
+        // Seed a reservation in this disposable test database to distinguish available from on-hand.
+        jdbc.sql("update inventory set reserved=2 where product_id=?").param(product).update();
+        availability(product, 1);
+        mvc.perform(put("/api/v1/cart/items/" + product).header("Authorization", "Bearer " + buyer.accessToken())
+                .contentType("application/json").content("{\"quantity\":2}"))
+                .andExpect(status().isConflict()).andExpect(jsonPath("$.message").value("Only 1 left."));
+        assertThat(carts.get(buyer.id()).items()).isEmpty();
+        assertThat(carts.set(buyer.id(), product, 1).items().getFirst().availableQuantity()).isEqualTo(1);
+        assertThat(inventory.get(product).reserved()).isEqualTo(2);
     }
 
     @Test void paymentFailureReleasesStockAndKeepsHistoryAndCart() {

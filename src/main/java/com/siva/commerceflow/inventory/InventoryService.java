@@ -16,6 +16,14 @@ public class InventoryService {
         return jdbc.sql("select product_id,on_hand,reserved,on_hand-reserved available from inventory where product_id=?")
                 .param(id).query(Stock.class).optional().orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Inventory not found"));
     }
+    public Map<Long, Integer> availableQuantities(Collection<Long> productIds) {
+        if (productIds.isEmpty()) return Map.of();
+        var quantities = new HashMap<Long, Integer>();
+        jdbc.sql("select product_id,on_hand,reserved,on_hand-reserved available from inventory where product_id in (:ids)")
+                .param("ids", productIds).query(Stock.class).list()
+                .forEach(stock -> quantities.put(stock.productId(), stock.available()));
+        return quantities;
+    }
     @Transactional
     public Stock adjust(long productId, int delta, String reason, long actorId) {
         if (delta == 0 || delta < -1000000 || delta > 1000000 || reason == null || reason.isBlank() || reason.length() > 200)

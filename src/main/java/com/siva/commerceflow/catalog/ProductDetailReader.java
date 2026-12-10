@@ -19,7 +19,7 @@ public class ProductDetailReader {
     private final MeterRegistry metrics;
     private final boolean enabled;
     private final Duration ttl;
-    private record Revision(long version, boolean active) {}
+    private record Revision(long version, boolean active, int availableQuantity) {}
 
     public ProductDetailReader(ProductService products, JdbcClient jdbc, StringRedisTemplate redis, ObjectMapper json,
             MeterRegistry metrics, @Value("${app.cache.enabled:true}") boolean enabled,
@@ -29,14 +29,20 @@ public class ProductDetailReader {
     }
     public ProductResponse get(Long id) {
         if (!enabled) { count("bypass"); return products.getProductById(id); }
-        // Small authoritative revision check prevents post-commit stale refill and hides inactive products
-        // even if Redis eviction fails. A cache hit avoids the full JPA load, not all SQL.
-        var revision = jdbc.sql("select version,active from products where id=?").param(id).query(Revision.class)
+        // Always overlay live sellable stock, including cache hits. Inventory changes do not
+        // advance the product version; cached availability must never hide a sale or restock.
+        var revision = jdbc.sql("""
+                select p.version,p.active,i.on_hand-i.reserved available_quantity
+                from products p join inventory i on i.product_id=p.id where p.id=?
+                """).param(id).query(Revision.class)
                 .optional().filter(Revision::active).orElseThrow(ProductService::notFound);
         String key = key(id, revision.version());
         try {
             String cached = redis.opsForValue().get(key);
-            if (cached != null) { var result = json.readValue(cached, ProductResponse.class); count("hit"); return result; }
+            if (cached != null) {
+                var result = json.readValue(cached, ProductResponse.class);
+                count("hit"); return result.withAvailableQuantity(revision.availableQuantity());
+            }
         } catch (RuntimeException e) { count("error"); }
         count("miss");
         var product = products.getProductById(id);

@@ -1,9 +1,9 @@
 import { useState } from 'react';
 import type { FormEvent } from 'react';
-import { api } from './api';
+import { ApiFailure, api } from './api';
 import { useAuth } from './auth';
 import type { Product, Category, Page } from './types';
-import { Empty, ErrorMessage, Loading, Pager, money, useLoad } from './ui';
+import { Empty, ErrorMessage, Loading, Pager, StockBadge, money, stockMessage, useLoad } from './ui';
 
 export function Catalogue() {
   const [query,setQuery] = useState(''), [page,setPage] = useState(0);
@@ -26,7 +26,7 @@ export function Catalogue() {
       <div><div className="section-line"><h2>The catalogue</h2><span className="muted">{products.data?.totalElements ?? 0} products</span></div>
         <ErrorMessage error={products.error}/>{products.loading ? <Loading/> : products.data?.content.length ? <div className="product-grid">{products.data.content.map((p,index) => <a className="product-card" href={'#/products/' + p.id} key={p.id}>
           <div className={'product-art tone-' + index%4} aria-hidden="true"><span>{p.name.split(' ').slice(0,2).map(w=>w[0]).join('')}</span><small>{categories.data?.find(c=>c.id===p.categoryId)?.name ?? 'Collection'}</small></div>
-          <div className="product-info"><small>{p.sku}</small><h3>{p.name}</h3><div><strong>{money(p.price)}</strong><span aria-hidden="true">↗</span></div></div></a>)}</div> : !products.error && <Empty>No products match. Try a different filter.</Empty>}
+          <div className="product-info"><small>{p.sku}</small><h3>{p.name}</h3><StockBadge available={p.availableQuantity}/><div><strong>{money(p.price)}</strong><span aria-hidden="true">↗</span></div></div></a>)}</div> : !products.error && <Empty>No products match. Try a different filter.</Empty>}
         {products.data && <Pager page={page} totalPages={products.data.totalPages} onChange={setPage}/>}
       </div></section>
   </>;
@@ -36,14 +36,20 @@ export function ProductDetail({ id }: { id:string }) {
   const { session } = useAuth();
   const [busy,setBusy] = useState(false), [error,setError] = useState<unknown>(), [added,setAdded] = useState(false);
   async function add(e:FormEvent<HTMLFormElement>) {
-    e.preventDefault(); setBusy(true); setError(undefined); setAdded(false);
-    try { await api('/cart/items/' + id, 'PUT', { quantity:Number(new FormData(e.currentTarget).get('quantity')) }); setAdded(true); }
-    catch(e) { setError(e); } finally { setBusy(false); }
+    e.preventDefault(); setError(undefined); setAdded(false);
+    const quantity = Number(new FormData(e.currentTarget).get('quantity'));
+    if (!product.data) return;
+    if (quantity > product.data.availableQuantity) { setError(new Error(stockMessage(product.data.availableQuantity))); return; }
+    setBusy(true);
+    try { await api('/cart/items/' + id, 'PUT', { quantity }); setAdded(true); }
+    catch(e) { setError(e); if (e instanceof ApiFailure && e.status === 409) product.reload(); }
+    finally { setBusy(false); }
   }
   return <><a className="back" href="#/catalogue">← Back to catalogue</a><ErrorMessage error={product.error}/>{product.loading ? <Loading/> : product.data && <section className="detail-grid">
     <div className="product-art large" aria-hidden="true"><span>{product.data.name.split(' ').slice(0,2).map(w=>w[0]).join('')}</span></div>
-    <div className="panel"><span className="eyebrow">{product.data.sku}</span><h1>{product.data.name}</h1><p className="price">{money(product.data.price)}</p><p className="muted">Add this product to your cart. Availability and final prices are checked at checkout.</p>
+    <div className="panel"><span className="eyebrow">{product.data.sku}</span><h1>{product.data.name}</h1><p className="price">{money(product.data.price)}</p><StockBadge available={product.data.availableQuantity}/><p className="muted">{product.data.availableQuantity} available. Items in your cart do not reserve stock. Final availability and prices are checked at checkout.</p>
       <ErrorMessage error={error}/>{added && <div className="notice" role="status">Cart quantity updated. <a href="#/cart">View cart →</a></div>}
-      {session ? <form onSubmit={add}><label>Quantity<input name="quantity" type="number" min="1" max="99" defaultValue="1" required/></label><button disabled={busy}>{busy?'Updating…':'Set cart quantity'}</button></form> : <a className="button" href="#/login">Log in to add to cart</a>}
+      {session ? <form onSubmit={add}><label>Quantity<input name="quantity" type="number" min="1" max="99" defaultValue="1" required disabled={busy || product.data.availableQuantity === 0}/></label><button disabled={busy || product.data.availableQuantity === 0}>{busy?'Updating…':'Set cart quantity'}</button></form> : product.data.availableQuantity > 0 ? <a className="button" href="#/login">Log in to add to cart</a> : <button disabled>Out of stock</button>}
+      <button className="secondary" disabled={busy} onClick={()=>{setAdded(false); product.reload();}}>Refresh availability</button>
     </div></section>}</>;
 }
